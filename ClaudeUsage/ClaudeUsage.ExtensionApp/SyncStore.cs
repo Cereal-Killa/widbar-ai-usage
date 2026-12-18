@@ -13,8 +13,7 @@ public sealed record Bucket(DateTime StartUtc, string Model, Totals Totals, int 
 // files of the others. Keeping the folder in sync (OneDrive, Syncthing, a network
 // share) is up to the user.
 //
-// File: <prefix><machine>.json, where the prefix comes from the provider
-// (usage- for Claude, the name older versions used; openai-usage- for OpenAI).
+// File: usage-<machine>.json
 //   { "version": 1, "machine": "NAS", "updated": "2026-11-10T09:00:00Z",
 //     "buckets": [ { "t": "2026-11-10T09:15:00Z", "m": "claude-sonnet-5-5",
 //                    "i": 120, "o": 800, "cw": 5000, "cr": 90000, "c": 0.021, "n": 3 } ] }
@@ -55,8 +54,7 @@ public static class SyncStore
 
     private static string OwnFile(IUsageProvider provider, string folder) => Path.Combine(folder, $"{provider.SyncPrefix}{MachineId}.json");
 
-    // What was last written, per provider prefix.
-    private static readonly Dictionary<string, string> LastWritten = new();
+    private static string _lastWritten = "";
 
     // True when the shared folder could not be reached on the last round (offline
     // network drive, Tailscale not connected, ...). False when it was reachable or
@@ -94,14 +92,14 @@ public static class SyncStore
                 }).ToList(),
             };
             // Compare without the timestamp so an idle computer does not rewrite the file.
-            var signature = JsonSerializer.Serialize(dto.Buckets);
             var path = OwnFile(provider, folder);
-            if (LastWritten.GetValueOrDefault(provider.SyncPrefix) == signature && File.Exists(path)) return;
+            var signature = path + JsonSerializer.Serialize(dto.Buckets);
+            if (signature == _lastWritten && File.Exists(path)) return;
 
             var tmp = path + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
             File.Move(tmp, path, overwrite: true);
-            LastWritten[provider.SyncPrefix] = signature;
+            _lastWritten = signature;
         }
         catch { /* folder offline or read-only: carry on with local numbers */ }
     }
@@ -113,9 +111,8 @@ public static class SyncStore
         try
         {
             if (!Directory.Exists(folder)) return result;
-            var prefix = provider.SyncPrefix;
             var own = Path.GetFileName(OwnFile(provider, folder));
-            foreach (var file in Directory.EnumerateFiles(folder, prefix + "*.json"))
+            foreach (var file in Directory.EnumerateFiles(folder, provider.SyncPrefix + "*.json"))
             {
                 if (string.Equals(Path.GetFileName(file), own, StringComparison.OrdinalIgnoreCase)) continue;
                 try
@@ -123,7 +120,7 @@ public static class SyncStore
                     using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                     var dto = JsonSerializer.Deserialize<FileDto>(fs);
                     if (dto is null || dto.Version != 1) continue;
-                    var source = string.IsNullOrWhiteSpace(dto.Machine) ? Path.GetFileNameWithoutExtension(file)[prefix.Length..] : dto.Machine.Trim();
+                    var source = string.IsNullOrWhiteSpace(dto.Machine) ? Path.GetFileNameWithoutExtension(file)[provider.SyncPrefix.Length..] : dto.Machine.Trim();
                     foreach (var b in dto.Buckets)
                     {
                         var start = b.T.Kind == DateTimeKind.Utc ? b.T : b.T.ToUniversalTime();

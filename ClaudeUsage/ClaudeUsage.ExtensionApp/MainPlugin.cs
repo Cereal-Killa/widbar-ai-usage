@@ -9,8 +9,7 @@ namespace ClaudeUsage.ExtensionApp;
 
 // Claude usage widget: today's token count on the taskbar, a breakdown of the
 // last 5 hours / 7 days / 30 days plus per-model usage in the flyout. Data comes
-// from the local logs of the chosen service's tool (Claude Code, Codex), see
-// IUsageProvider, so no sign-in is required.
+// from Claude Code's local session logs, so no sign-in is required.
 public sealed partial class MainPlugin :
     WidgetPluginBase,
     IConfigurableWidgetPlugin,
@@ -27,16 +26,12 @@ public sealed partial class MainPlugin :
     private StackPanel? _flyoutRoot;
     private DispatcherQueue? _dispatcher;
     private DispatcherTimer? _timer;
-    private int _refreshing;
+    private Task _refresh = Task.CompletedTask;
+    private int _generation;
     private PlanResult? _plan;
     private DateTime _planFetchedAt = DateTime.MinValue;
     private bool _signingIn;
-    private string _loadedProvider = Providers.Default.Id; // the provider the cached data above belongs to
 
-    // Raised on the UI thread after new numbers are in, so an open settings page can update.
-    private event Action? DataRefreshed;
-
-    // Must match WidBarPluginId in the csproj and the package manifest.
     public override string Id => "com.claudeusage.widget";
     public override string Name => "Claude Usage";
 
@@ -48,7 +43,6 @@ public sealed partial class MainPlugin :
 
     private sealed class Settings
     {
-        // Which AI service the widget shows (a provider id, see Providers.All).
         public string Provider { get; set; } = Providers.Default.Id;
         // Taskbar view
         public bool ShowSession { get; set; } = true;
@@ -65,9 +59,7 @@ public sealed partial class MainPlugin :
         // Data
         public int RefreshMinutes { get; set; } = 1;
         public bool IncludeCacheReads { get; set; } = false;
-        // Log folder per provider id; a missing entry means the provider's default.
         public Dictionary<string, string> DataFolders { get; set; } = new();
-        // Claude's log folder as older versions saved it. Moved into DataFolders on load.
         public string? DataFolder { get; set; }
         // Optional folder shared between computers (synced by the user) for combined statistics.
         public string? SyncFolder { get; set; }
@@ -114,7 +106,6 @@ public sealed partial class MainPlugin :
     public override async Task InitializeAsync(IWidgetContext context)
     {
         _settings = Settings.FromJson(context.SettingsJson);
-        _loadedProvider = _settings.Provider;
         ApplyThresholds(_settings);
         await base.InitializeAsync(context);
         context.PreviewVisibilityChanged += OnPreviewVisibilityChanged;
@@ -143,9 +134,22 @@ public sealed partial class MainPlugin :
 
     public override void OnSettingsDraftChanged(string settingsJson)
     {
+        var previous = _settings;
         _settings = Settings.FromJson(settingsJson);
         ApplyThresholds(_settings);
-        if (_settings.Provider != _loadedProvider) ResetData();
+        if (previous.Provider != _settings.Provider || previous.FolderFor(_settings.Provider) != _settings.FolderFor(_settings.Provider))
+        {
+            _generation++;
+            _snapshot = _view = null;
+            _buckets = [];
+            _weekStart = null;
+            _filter = null;
+            if (previous.Provider != _settings.Provider || !Provider.CanSignIn)
+            {
+                _plan = null;
+                _planFetchedAt = DateTime.MinValue;
+            }
+        }
         if (_timer is not null) _timer.Interval = TimeSpan.FromMinutes(_settings.RefreshMinutes);
         RebuildPreview();
         RenderFlyout();
@@ -171,19 +175,6 @@ public sealed partial class MainPlugin :
         return ValueTask.CompletedTask;
     }
 
-    // Another service was picked: what is cached belongs to the old one.
-    private void ResetData()
-    {
-        _loadedProvider = _settings.Provider;
-        _snapshot = null;
-        _view = null;
-        _buckets = [];
-        _weekStart = null;
-        _filter = null;
-        _plan = null;
-        _planFetchedAt = DateTime.MinValue;
-    }
-
     private void OnPreviewVisibilityChanged(object? sender, bool visible) => SetUpdatesEnabled(visible);
 
     private void SetUpdatesEnabled(bool visible)
@@ -201,38 +192,38 @@ public sealed partial class MainPlugin :
 
     // Log parsing can touch many MB, so it runs off the UI thread; overlapping
     // refreshes are dropped.
-    private async Task RefreshAsync()
+    private Task RefreshAsync() => _refresh.IsCompleted ? _refresh = ReadAsync() : _refresh;
+
+    private async Task ReadAsync()
     {
-        if (Interlocked.Exchange(ref _refreshing, 1) == 1) return;
+        var generation = _generation;
         var provider = Provider;
-        var stale = false;
         try
         {
             var folder = _settings.FolderFor(provider.Id);
             await provider.EnsurePricesAsync();
-            // Real plan limits. A live request (Claude) at most every 5 minutes and never
-            // while a sign-in is open; limits read from local logs (OpenAI) every round.
-            var planEvery = provider.CanSignIn ? TimeSpan.FromMinutes(Math.Max(5, _settings.RefreshMinutes)) : TimeSpan.Zero;
-            PlanResult? plan = null;
-            if (!_signingIn && DateTime.UtcNow - _planFetchedAt > planEvery) plan = await provider.FetchPlanAsync(folder);
-            var sync = _settings.SyncFolder;
-            var buckets = await Task.Run(() => UsageReader.ReadBuckets(provider, folder, sync));
-            // The service was switched while reading: these numbers belong to the old one.
-            if (provider.Id != Provider.Id) { stale = true; return; }
-            if (plan is not null)
+            if (generation != _generation) return;
+            // Real plan limits: at most every 5 minutes, and never while a sign-in is open.
+            if ((!provider.CanSignIn || !_signingIn) && DateTime.UtcNow - _planFetchedAt > TimeSpan.FromMinutes(Math.Max(5, _settings.RefreshMinutes)))
             {
+                var plan = await provider.FetchPlanAsync(folder);
+                if (generation != _generation) return;
                 _planFetchedAt = DateTime.UtcNow;
                 // A transient error keeps the last good numbers on screen.
                 if (plan.State != PlanState.Error || _plan?.State != PlanState.Ok) _plan = plan;
             }
-            // The weekly window started one window length before it resets.
-            _weekStart = _plan?.Limits is { WeekResets: { } wr } wl ? wr.ToLocalTime().DateTime - wl.WeekSpan : null;
+            // The weekly window started 7 days before it resets.
+            var weekStart = _plan?.Limits?.WeekResets?.ToLocalTime().DateTime.AddDays(-7);
+            var sync = _settings.SyncFolder;
+            var buckets = await Task.Run(() => UsageReader.ReadBuckets(provider, folder, sync));
+            if (generation != _generation) return;
             _buckets = buckets;
+            _weekStart = weekStart;
             Recompute();
-            _dispatcher?.TryEnqueue(() => { if (Loc.Refresh()) RebuildPreview(); RenderPreview(); RenderFlyout(); DataRefreshed?.Invoke(); });
+            _dispatcher?.TryEnqueue(() => { if (Loc.Refresh()) RebuildPreview(); RenderPreview(); RenderFlyout(); });
         }
         catch { /* keep showing the last snapshot */ }
-        finally { Interlocked.Exchange(ref _refreshing, 0); if (stale) _ = RefreshAsync(); }
+        finally { if (generation != _generation) await ReadAsync(); }
     }
 
     private const string RepoUrl = "https://github.com/Cheaterdev/widbar-claude-usage";
@@ -274,7 +265,16 @@ public sealed partial class MainPlugin :
     {
         if (_snapshot is null && _plan?.Limits is null) return null;
         double session, week;
-        if (_plan?.Limits is { } pl) { session = pl.SessionPct; week = pl.WeekPct; }
+        if (_plan?.Limits is { } pl)
+        {
+            session = pl.SessionPct;
+            week = pl.WeekPct;
+            if (!Provider.CanSignIn && _snapshot is { } s)
+            {
+                if (!pl.HasSession) session = Percent(s.Last5Hours, st.SessionLimitM, st.IncludeCacheReads);
+                if (!pl.HasWeek) week = Percent(s.Last7Days, st.WeekLimitM, st.IncludeCacheReads);
+            }
+        }
         else
         {
             session = Percent(_snapshot!.Last5Hours, st.SessionLimitM, st.IncludeCacheReads);
@@ -419,14 +419,14 @@ public sealed partial class MainPlugin :
         string Reset(DateTimeOffset? r)
         {
             if (r is not { } v || !_settings.ShowFlyoutTime) return "";
-            return L("{0} left", Left(v)) + "\n" + L("Resets {0}", When(v));
+            var local = v.ToLocalTime();
+            var when = local.Date == DateTime.Today ? local.ToString("t", Loc.Culture) : local.ToString("ddd", Loc.Culture) + " " + local.ToString("t", Loc.Culture);
+            return L("{0} left", Left(v)) + "\n" + L("Resets {0}", when);
         }
         if (_plan?.Limits is { } pl)
         {
-            // Limits read from a log: a window that has reset since then has no known end yet.
-            string Until(DateTimeOffset? r) => r is null && pl.AsOf is not null && _settings.ShowFlyoutTime ? L("Renewed") : Reset(r);
-            if (pl.HasSession) Ring(0, L("5-hour limit"), pl.SessionPct, Until(pl.SessionResets), ArcRing.Coral, pl.SessionResets, pl.SessionSpan);
-            if (pl.HasWeek) Ring(1, L("Weekly limit"), pl.WeekPct, Until(pl.WeekResets), ArcRing.Blue, pl.WeekResets, pl.WeekSpan);
+            if (pl.HasSession) Ring(0, L("5-hour limit"), pl.SessionPct, Reset(pl.SessionResets), ArcRing.Coral, pl.SessionResets, TimeSpan.FromHours(5));
+            if (pl.HasWeek) Ring(1, L("Weekly limit"), pl.WeekPct, Reset(pl.WeekResets), ArcRing.Blue, pl.WeekResets, TimeSpan.FromDays(7));
         }
         else
         {
@@ -438,15 +438,6 @@ public sealed partial class MainPlugin :
         else
             Ring(2, L("Today"), Percent(s.Today, _settings.DayLimitM), Local(s.Today, _settings.DayLimitM), ArcRing.Teal);
         p.Add(row);
-
-        // Limits taken from the tool's log are only as fresh as its last request.
-        if (_plan?.Limits?.AsOf is { } asOf)
-            p.Add(new TextBlock
-            {
-                Text = L("Limits from your last {0} request, {1}.", provider.ToolName, When(asOf)),
-                FontSize = 11, Opacity = 0.6, TextWrapping = TextWrapping.Wrap,
-                HorizontalAlignment = HorizontalAlignment.Center, TextAlignment = TextAlignment.Center,
-            });
 
         // Weekly limits that apply to a single model (e.g. Fable), when the account has them.
         if (_plan?.State == PlanState.Ok && _plan.Limits?.Scoped is { Count: > 0 } scoped)
@@ -551,26 +542,16 @@ public sealed partial class MainPlugin :
             p.Add(Card(cbody));
         }
 
-        if (_plan?.State == PlanState.NoData)
+        if (_plan?.State == PlanState.NeedsSignIn || (_plan?.State == PlanState.Error && _plan.Limits is null))
         {
-            // Limits come from the tool's own log, and it has not written any yet.
-            p.Add(new TextBlock
-            {
-                Text = L("No {0} plan limits found yet. They appear after your next {0} request. Until then the rings use the budgets from settings.", provider.ToolName),
-                TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = 0.7,
-            });
-        }
-        else if (_plan?.State == PlanState.NeedsSignIn || (_plan?.State == PlanState.Error && _plan.Limits is null))
-        {
-            // Only Claude asks for a sign-in; it is done through Claude Code.
-            var missing = _plan.State == PlanState.NeedsSignIn && provider.CanSignIn && PlanUsage.ClaudeExe() is null;
+            var missing = _plan.State == PlanState.NeedsSignIn && PlanUsage.ClaudeExe() is null;
             var msg = new TextBlock
             {
                 Text = missing
                     ? L("Claude Code was not found on this computer. Install it to show your real plan limits. Until then the rings use the budgets from settings.")
                     : _plan.State == PlanState.NeedsSignIn
                     ? L("Sign in to Claude to show your real plan limits. Until then the rings use the budgets from settings.")
-                    : L("Couldn't read plan limits ({0}). Showing local estimates.", _plan.Message ?? ""),
+                    : L("Couldn't read plan limits ({0}). Showing local estimates.", _plan.Message ?? provider.ToolName),
                 TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = 0.7,
             };
             p.Add(msg);
@@ -612,11 +593,10 @@ public sealed partial class MainPlugin :
         var note = cache
             ? L("Totals include cache reads.")
             : L("Cache reads not counted ({0} in 30 days).", UsageReader.Compact(v.Last30Days.CacheRead));
-        var footer = L("{0} Costs = tokens x {1}'s published API prices, not your plan bill. Source: {2} logs. Updated {3}.",
-            note, provider.Vendor, provider.ToolName, s.GeneratedAt.ToString("t", Loc.Culture));
+        var footer = L("{0} Costs = tokens x {1}'s published API prices, not your plan bill. Source: {2} logs. Updated {3}.", note, provider.Vendor, provider.ToolName, s.GeneratedAt.ToString("t", Loc.Culture));
         footer += "\n" + L("Unofficial: not affiliated with {0}.", provider.Vendor);
         var noUsageNote = L("No {0} usage found in the last 30 days.\nLooked in: {1}", provider.ToolName, _settings.FolderFor(provider.Id) ?? provider.DefaultRoot)
-            + "\n" + L("Use {0} on other computers? Set a shared folder in Settings.", provider.ToolName);
+            + "\n" + L("Use {0} on other computers? Set a shared folder in Settings.", provider.Name);
         // With the footer hidden only the troubleshooting hint for missing usage is kept.
         if (_settings.HideFooter) footer = noUsage ? noUsageNote : "";
         else if (noUsage) footer = noUsageNote + "\n\n" + footer;

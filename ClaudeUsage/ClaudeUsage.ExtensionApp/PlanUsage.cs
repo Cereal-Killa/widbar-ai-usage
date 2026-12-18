@@ -7,28 +7,18 @@ namespace ClaudeUsage.ExtensionApp;
 // Extra usage ("credits") on top of the plan: a monthly spending cap. Amounts are in cents.
 public sealed record ExtraUsage(bool Enabled, double? Limit, double? Used, double? Pct);
 
-// SessionWindow and WeekWindow are the lengths of the two limit windows (5 hours
-// and 7 days unless the service says otherwise). AsOf is set when the limits were
-// read from a log rather than asked for live: they are as fresh as that entry.
 public sealed record PlanLimits(
     double SessionPct, DateTimeOffset? SessionResets,
     double WeekPct, DateTimeOffset? WeekResets,
     bool HasSession = true, bool HasWeek = true, ExtraUsage? Extra = null,
-    IReadOnlyList<ScopedLimit>? Scoped = null,
-    TimeSpan? SessionWindow = null, TimeSpan? WeekWindow = null,
-    string? PlanName = null, DateTimeOffset? AsOf = null)
-{
-    public TimeSpan SessionSpan => SessionWindow ?? TimeSpan.FromHours(5);
-    public TimeSpan WeekSpan => WeekWindow ?? TimeSpan.FromDays(7);
-}
+    IReadOnlyList<ScopedLimit>? Scoped = null);
 
 // A weekly limit that applies to one model only (for example "Fable").
 public sealed record ScopedLimit(string Name, double Pct, DateTimeOffset? Resets);
 
 public sealed record AccountInfo(string? Name, string? Email, string? Plan);
 
-// NoData: the service reports limits in its logs, but none were found yet.
-public enum PlanState { Ok, NeedsSignIn, Error, NoData }
+public enum PlanState { Ok, NeedsSignIn, Error }
 
 public sealed record PlanResult(PlanState State, PlanLimits? Limits = null, string? Message = null);
 

@@ -5,8 +5,8 @@ namespace ClaudeUsage.ExtensionApp;
 
 // OpenAI: Codex's local session logs (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl,
 // plus archived_sessions). Everything comes from those files: token counts per
-// response, and the plan limits Codex records with every request. No sign-in,
-// no token is read and nothing is sent anywhere.
+// response, and the plan limits Codex records when available. No sign-in,
+// no credentials or session data are sent.
 //
 // Log lines used (one JSON object per line):
 //   {"timestamp":..., "type":"token_usage_record", "payload":{"model":"gpt-6.3-astra",
@@ -24,7 +24,6 @@ public sealed class OpenAiProvider : IUsageProvider
     public string Name => "OpenAI";
     public string Vendor => "OpenAI";
     public string ToolName => "Codex";
-    public string AccountName => "ChatGPT";
     public string SyncPrefix => "openai-usage-";
     public bool CanSignIn => false;
 
@@ -41,8 +40,6 @@ public sealed class OpenAiProvider : IUsageProvider
     }
 
     public Task EnsurePricesAsync() => OpenAiPricing.EnsureAsync();
-
-    public AccountInfo? ReadAccount() => null;
 
     public double Cost(string model, long input, long output, long cacheWrite, long cacheRead) =>
         OpenAiPricing.Cost(model, input, output, cacheWrite, cacheRead);
@@ -89,22 +86,19 @@ public sealed class OpenAiProvider : IUsageProvider
                     }
                     else if (line.Contains("\"turn_context\"", StringComparison.Ordinal)) model = TurnModel(line) ?? model;
                     // Codex repeats the same count now and then; only a change is a new request.
-                    else if (line.Contains("\"token_count\"", StringComparison.Ordinal)
+                    else if (records.Count == 0 && line.Contains("\"token_count\"", StringComparison.Ordinal)
                         && TryCount(line, model, ref lastTotal, out var ts, out var t)) counts.Add((ts, model, t));
                 }
 
-                // Per-response records when the file has them, otherwise the older counters.
-                if (records.Count > 0)
-                    foreach (var r in records)
-                    {
-                        if (r.Ts.ToLocalTime() < cutoff) continue;
-                        // A resumed or forked session copies earlier records into a new file.
-                        if (r.Key is not null && !seen.Add(r.Key)) continue;
-                        buckets.Add(r.Ts, r.Model, r.T);
-                    }
-                else
-                    foreach (var c in counts.Where(c => c.Ts.ToLocalTime() >= cutoff))
-                        buckets.Add(c.Ts, c.Model, c.T);
+                // Upgraded sessions can start with legacy counters and continue with response records.
+                foreach (var c in counts)
+                    if (c.Ts.ToLocalTime() >= cutoff && (records.Count == 0 || c.Ts < records[0].Ts)) buckets.Add(c.Ts, c.Model, c.T);
+                foreach (var r in records)
+                {
+                    if (r.Ts.ToLocalTime() < cutoff) continue;
+                    if (r.Key is not null && !seen.Add(r.Key)) continue;
+                    buckets.Add(r.Ts, r.Model, r.T);
+                }
             }
             catch { /* file locked or being rewritten; skip it this round */ }
         }
@@ -116,7 +110,7 @@ public sealed class OpenAiProvider : IUsageProvider
     // inside output_tokens. Input here is only the uncached part, as for Claude.
     private static Totals ToTotals(string model, JsonElement u)
     {
-        long L(string n) => u.TryGetProperty(n, out var v) && v.TryGetInt64(out var x) ? x : 0;
+        long L(string n) => u.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var x) ? x : 0;
 
         long input = L("input_tokens"), cached = L("cached_input_tokens"),
             write = L("cache_write_input_tokens"), output = L("output_tokens");
@@ -171,7 +165,7 @@ public sealed class OpenAiProvider : IUsageProvider
             if (!info.TryGetProperty("last_token_usage", out var last) || last.ValueKind != JsonValueKind.Object) return false;
 
             long total = info.TryGetProperty("total_token_usage", out var tt) && tt.ValueKind == JsonValueKind.Object
-                && tt.TryGetProperty("total_tokens", out var tv) && tv.TryGetInt64(out var x) ? x : -1;
+                && tt.TryGetProperty("total_tokens", out var tv) && tv.ValueKind == JsonValueKind.Number && tv.TryGetInt64(out var x) ? x : -1;
             if (total >= 0 && total == lastTotal) return false;
             lastTotal = total;
 
@@ -183,39 +177,33 @@ public sealed class OpenAiProvider : IUsageProvider
 
     // ---- Plan limits ----
 
-    // Codex records the current limits with each request. The newest record wins.
-    // Only the last few session files are opened: the newest one almost always has it.
+    // Use the newest valid limits across sessions, skipping files older than that entry.
     public Task<PlanResult> FetchPlanAsync(string? root) => Task.Run(() => ReadLimits(root));
 
     private PlanResult ReadLimits(string? root)
     {
         try
         {
-            var files = SessionFiles(root).Select(f => new FileInfo(f)).OrderByDescending(f => f.LastWriteTimeUtc).Take(5);
             (DateTimeOffset Ts, PlanLimits Limits)? best = null;
-            foreach (var file in files)
+            foreach (var file in SessionFiles(root).Select(f => new FileInfo(f)).OrderByDescending(f => f.LastWriteTimeUtc))
             {
-                var found = LastLimits(file.FullName);
-                if (found is { } f && (best is null || f.Ts > best.Value.Ts)) best = f;
+                if (best is { } latest && file.LastWriteTimeUtc < latest.Ts.UtcDateTime) break;
+                try
+                {
+                    using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    using var sr = new StreamReader(fs);
+                    string? line;
+                    while ((line = sr.ReadLine()) is not null)
+                    {
+                        if (!line.Contains("\"rate_limits\"", StringComparison.Ordinal) || !line.Contains("\"used_percent\"", StringComparison.Ordinal)) continue;
+                        if (ParseLimits(line) is { } f && (best is null || f.Ts > best.Value.Ts)) best = f;
+                    }
+                }
+                catch { /* skip inaccessible files */ }
             }
-            return best is { } b ? new PlanResult(PlanState.Ok, b.Limits) : new PlanResult(PlanState.NoData);
+            return best is { } b ? new PlanResult(PlanState.Ok, b.Limits) : new PlanResult(PlanState.Error);
         }
         catch (Exception ex) { return new PlanResult(PlanState.Error, Message: ex.GetType().Name); }
-    }
-
-    private static (DateTimeOffset Ts, PlanLimits Limits)? LastLimits(string file)
-    {
-        string? last = null;
-        try
-        {
-            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs);
-            string? line;
-            while ((line = sr.ReadLine()) is not null)
-                if (line.Contains("\"rate_limits\"", StringComparison.Ordinal) && line.Contains("\"used_percent\"", StringComparison.Ordinal)) last = line;
-        }
-        catch { return null; }
-        return last is null ? null : ParseLimits(last);
     }
 
     private static (DateTimeOffset Ts, PlanLimits Limits)? ParseLimits(string line)
@@ -228,52 +216,39 @@ public sealed class OpenAiProvider : IUsageProvider
             if (!root.TryGetProperty("payload", out var p) || p.ValueKind != JsonValueKind.Object) return null;
             if (!p.TryGetProperty("rate_limits", out var rl) || rl.ValueKind != JsonValueKind.Object) return null;
 
-            var windows = new[] { "primary", "secondary" }.Select(n => Window(rl, n, ts)).Where(w => w is not null).Select(w => w!.Value).ToList();
-            if (windows.Count == 0) return null;
-
-            // Short windows (up to a day) fill the 5-hour slot, longer ones the weekly slot.
-            var session = windows.Where(w => w.Span <= TimeSpan.FromDays(1)).OrderBy(w => w.Span).Cast<Win?>().FirstOrDefault();
-            var week = windows.Where(w => w.Span > TimeSpan.FromDays(1)).OrderByDescending(w => w.Span).Cast<Win?>().FirstOrDefault();
-            var plan = rl.TryGetProperty("plan_type", out var pt) && pt.ValueKind == JsonValueKind.String ? pt.GetString() : null;
-            if (plan is { Length: > 0 }) plan = char.ToUpper(plan[0]) + plan[1..];
-
-            var limits = new PlanLimits(
-                session?.Pct ?? 0, session?.Resets,
-                week?.Pct ?? 0, week?.Resets,
-                session is not null, week is not null,
-                SessionWindow: session?.Span, WeekWindow: week?.Span,
-                PlanName: plan, AsOf: ts);
+            var windows = new[] { Window(rl, "primary", ts), Window(rl, "secondary", ts) };
+            var session = windows.FirstOrDefault(w => w?.Minutes == 300);
+            var week = windows.FirstOrDefault(w => w?.Minutes == 10080);
+            if (session is null && week is null) return null;
+            var limits = new PlanLimits(session?.Pct ?? 0, session?.Resets, week?.Pct ?? 0, week?.Resets, session is not null, week is not null);
             return (ts, limits);
         }
         catch { return null; }
     }
 
-    private readonly record struct Win(double Pct, DateTimeOffset? Resets, TimeSpan Span);
+    private readonly record struct Win(double Pct, DateTimeOffset? Resets, int Minutes);
 
     // A window that has reset since the log entry was written starts again at 0%;
     // when the next one ends is not known until Codex is used again.
     private static Win? Window(JsonElement rl, string name, DateTimeOffset loggedAt)
     {
         if (!rl.TryGetProperty(name, out var w) || w.ValueKind != JsonValueKind.Object) return null;
-        if (!w.TryGetProperty("used_percent", out var u) || !u.TryGetDouble(out var pct)) return null;
+        if (!w.TryGetProperty("used_percent", out var u) || u.ValueKind != JsonValueKind.Number || !u.TryGetDouble(out var pct)) return null;
 
-        var minutes = w.TryGetProperty("window_minutes", out var wm) && wm.TryGetInt64(out var mv) && mv > 0 ? mv : 0;
+        if (!w.TryGetProperty("window_minutes", out var wm) || wm.ValueKind != JsonValueKind.Number || !wm.TryGetInt32(out var minutes)) return null;
         DateTimeOffset? resets = null;
-        if (w.TryGetProperty("resets_at", out var ra) && ra.TryGetInt64(out var unix) && unix > 0) resets = DateTimeOffset.FromUnixTimeSeconds(unix);
-        else if (w.TryGetProperty("resets_in_seconds", out var ri) && ri.TryGetInt64(out var secs)) resets = loggedAt.AddSeconds(secs);
+        if (w.TryGetProperty("resets_at", out var ra) && ra.ValueKind == JsonValueKind.Number && ra.TryGetInt64(out var unix) && unix > 0) resets = DateTimeOffset.FromUnixTimeSeconds(unix);
+        else if (w.TryGetProperty("resets_in_seconds", out var ri) && ri.ValueKind == JsonValueKind.Number && ri.TryGetInt64(out var secs)) resets = loggedAt.AddSeconds(secs);
         if (resets is { } r && r <= DateTimeOffset.UtcNow) { pct = 0; resets = null; }
-        var span = minutes > 0 ? TimeSpan.FromMinutes(minutes) : name == "primary" ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
-        return new Win(pct, resets, span);
+        return new Win(pct, resets, minutes);
     }
 
     // gpt-6.3-astra -> GPT-6.3 Astra, gpt-5.3-codex -> GPT-5.3 Codex, o3 -> o3
     public string FriendlyModel(string model)
     {
         if (!model.StartsWith("gpt-", StringComparison.OrdinalIgnoreCase)) return model;
-        var parts = model[4..].Split('-', StringSplitOptions.RemoveEmptyEntries)
-            .Where(p => !p.All(char.IsDigit)) // date suffixes such as 2026-04-23
-            .ToList();
-        if (parts.Count == 0) return model;
+        var parts = Regex.Replace(model[4..], @"-\d{4}-\d{2}-\d{2}$", "").Split('-', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return model;
         var words = parts.Skip(1).Select(p => char.ToUpper(p[0]) + p[1..]);
         return string.Join(' ', new[] { "GPT-" + parts[0] }.Concat(words));
     }
@@ -283,7 +258,7 @@ public sealed class OpenAiProvider : IUsageProvider
 // readable price list, so the prices come from LiteLLM's public list (which cites
 // OpenAI's pricing page), fetched at most once a day and cached on disk. A small
 // built-in table is only the offline fallback. A ChatGPT plan is not billed this way.
-public static class OpenAiPricing
+internal static class OpenAiPricing
 {
     private const string Url = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
@@ -322,7 +297,7 @@ public static class OpenAiPricing
     private static readonly Regex Date = new(@"-\d{4}-\d{2}-\d{2}$", RegexOptions.Compiled);
 
     // Picks the OpenAI chat models out of LiteLLM's list.
-    public static Dictionary<string, ModelPrice> Parse(string json)
+    private static Dictionary<string, ModelPrice> Parse(string json)
     {
         var map = new Dictionary<string, ModelPrice>(StringComparer.OrdinalIgnoreCase);
         using var doc = JsonDocument.Parse(json);

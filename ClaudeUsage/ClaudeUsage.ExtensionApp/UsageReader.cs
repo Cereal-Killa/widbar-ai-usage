@@ -26,9 +26,9 @@ public sealed record UsageSnapshot(
     Totals? TodayInWindow = null,    // today, but only the part inside that window
     IReadOnlyList<string>? Sources = null); // computers that contributed (all of them, even when filtered)
 
-// Sums logged requests into 15-minute buckets per model, as every provider's
-// reader does. Nothing leaves the machine.
-public sealed class BucketBuilder
+public sealed record ModelPrice(double In, double Write5m, double Write1h, double Read, double Out);
+
+internal sealed class BucketBuilder
 {
     private const long BucketTicks = TimeSpan.TicksPerMinute * 15;
 
@@ -48,8 +48,8 @@ public sealed class BucketBuilder
 
 public static class UsageReader
 {
-    // Reads this computer's logs for the provider, optionally shares them through
-    // syncFolder and merges in what other computers shared there.
+    // Reads this computer's logs, optionally shares them through syncFolder and
+    // merges in what other computers shared there.
     public static List<Bucket> ReadBuckets(IUsageProvider provider, string? root, string? syncFolder = null)
     {
         var local = provider.ReadLocal(root);

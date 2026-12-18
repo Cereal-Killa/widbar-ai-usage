@@ -19,9 +19,6 @@ public interface IUsageProvider
     // The local tool whose logs are read: "Claude Code", "Codex".
     string ToolName { get; }
 
-    // What the account is called: "Claude", "ChatGPT".
-    string AccountName { get; }
-
     // Folder with the tool's logs when the user has not picked one.
     string DefaultRoot { get; }
 
@@ -41,9 +38,6 @@ public interface IUsageProvider
     // Real plan limits, or the reason they are missing.
     Task<PlanResult> FetchPlanAsync(string? root);
 
-    // Who is signed in, when the tool says so. Null when unknown.
-    AccountInfo? ReadAccount();
-
     // Estimated cost in USD, for shared files written without one.
     double Cost(string model, long input, long output, long cacheWrite, long cacheRead);
 
@@ -53,7 +47,7 @@ public interface IUsageProvider
 
 public static class Providers
 {
-    public static readonly IReadOnlyList<IUsageProvider> All = new IUsageProvider[] { new ClaudeProvider(), new OpenAiProvider() };
+    public static readonly IUsageProvider[] All = [new ClaudeProvider(), new OpenAiProvider()];
 
     public static IUsageProvider Default => All[0];
 

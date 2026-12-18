@@ -11,8 +11,7 @@ public sealed class ClaudeProvider : IUsageProvider
     public string Name => "Claude";
     public string Vendor => "Anthropic";
     public string ToolName => "Claude Code";
-    public string AccountName => "Claude";
-    public string SyncPrefix => "usage-"; // the name older versions used, so they still read each other
+    public string SyncPrefix => "usage-";
     public bool CanSignIn => true;
 
     public string DefaultRoot =>
@@ -22,12 +21,10 @@ public sealed class ClaudeProvider : IUsageProvider
 
     public Task<PlanResult> FetchPlanAsync(string? root) => PlanUsage.FetchAsync();
 
-    public AccountInfo? ReadAccount() => PlanUsage.ReadAccount();
-
     public double Cost(string model, long input, long output, long cacheWrite, long cacheRead) =>
         Pricing.Cost(model, input, output, cacheWrite, 0, cacheRead);
 
-    // Every assistant message carries a usage block; those are summed.
+    // Claude Code's own logs, summed into 15-minute buckets per model.
     public List<Bucket> ReadLocal(string? root)
     {
         root = string.IsNullOrWhiteSpace(root) ? DefaultRoot : root;
@@ -54,7 +51,8 @@ public sealed class ClaudeProvider : IUsageProvider
                     {
                         if (!line.Contains("\"usage\"", StringComparison.Ordinal)) continue;
                         if (!TryParse(line, out var ts, out var model, out var t, out var key)) continue;
-                        if (ts.ToLocalTime() < cutoff) continue;
+                        var local = ts.ToLocalTime();
+                        if (local < cutoff) continue;
                         if (key is not null && !seen.Add(key)) continue;
 
                         buckets.Add(ts, model, t);
@@ -112,8 +110,6 @@ public sealed class ClaudeProvider : IUsageProvider
 // Prices come from Anthropic's pricing page (platform.claude.com/docs/en/about-claude/pricing.md),
 // fetched at most once a day and cached on disk. A built-in table is only the
 // offline fallback. This is NOT what a Pro/Max plan bills: those are flat-rate.
-public sealed record ModelPrice(double In, double Write5m, double Write1h, double Read, double Out);
-
 public static class Pricing
 {
     private const string Url = "https://platform.claude.com/docs/en/about-claude/pricing.md";

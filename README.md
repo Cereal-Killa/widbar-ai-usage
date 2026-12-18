@@ -10,7 +10,7 @@ Claude Usage is a widget for [WidBar](https://apps.microsoft.com/detail/9PKLDNM8
 
 It can also show your OpenAI usage from [Codex](https://developers.openai.com/codex) instead: see *Choosing the AI service*.
 
-> This is an unofficial, community project. It is not made by or affiliated with Anthropic or OpenAI.
+> This is an unofficial, community project. It is not made by or affiliated with Anthropic.
 
 ## What you get
 
@@ -45,18 +45,13 @@ It can also show your OpenAI usage from [Codex](https://developers.openai.com/co
 
 ## Choosing the AI service
 
-Open **Settings > AI service** and pick **Claude (Claude Code)** or **OpenAI (Codex)**. Claude is the default, so an existing setup keeps working after the update. Each service has its own data folder; everything else (rings, colours, budgets, shared folder) is shared.
+In **Settings > AI service**, choose **Claude (Claude Code)** or **OpenAI (Codex)**. Claude is the default. Each service has its own data folder.
 
-### OpenAI (Codex)
+For OpenAI, the widget reads token counts and available limits from Codex's local session logs. No additional sign-in is required. The rings use local estimates until Codex logs your limits.
 
-There is nothing to sign in to. Codex writes your 5-hour and weekly limits into its own session logs (`.codex\sessions`) with every request, and the widget reads them from there, together with the token counts per model.
+OpenAI cost estimates use [LiteLLM's public price list](https://github.com/BerriAI/litellm), downloaded from `raw.githubusercontent.com` and cached locally.
 
-- The limits are as fresh as your **last Codex request**. The flyout says when that was. A window that has reset since then shows 0% and **Renewed**; its next reset time appears after your next request.
-- Usage in ChatGPT itself, or Codex on other computers, moves your limits too, but only shows up here after your next Codex request on this computer.
-- Costs use OpenAI's API prices, taken from [LiteLLM's public price list](https://github.com/BerriAI/litellm) (OpenAI publishes no machine-readable list) and refreshed once a day. A ChatGPT Plus or Pro plan is a flat fee, so this is not your bill.
-- Codex counts cached input inside its input tokens. The widget splits it out, so **Count cache reads** works the same way for both services.
-
-## First-time setup for Claude: sign in
+## First-time setup: sign in
 
 Out of the box, the rings use rough estimates. To show your **real** limits, the same percentages and reset times you see in Claude:
 
@@ -81,11 +76,11 @@ Open the widget's settings from WidBar, or from the gear in the flyout. A live p
 | Section | What you can do |
 | --- | --- |
 | **AI service** | Choose Claude (Claude Code) or OpenAI (Codex). |
-| **Plan limits** | See which account is signed in. Sign in or sign in again. For OpenAI, see the plan and when the limits were last recorded. |
+| **Plan limits** | See which account is signed in. Sign in or sign in again. Claude only. |
 | **Taskbar view** | Show or hide the 5-hour, weekly and daily rings. Show or hide the small labels above the percentages. |
 | **Colours** | Choose the percentage where a ring turns amber (default 80) and red (default 95). |
 | **Data** | Choose how often it refreshes (1, 5 or 15 minutes). Count cache reads in token totals (off by default). Point to a different data folder for the selected service. |
-| **Token budgets** | Set 5-hour, weekly and daily budgets, in millions of tokens. They are used for the rings when real limits are not available. |
+| **Token budgets** | Set 5-hour, weekly and daily budgets, in millions of tokens. They are used for the rings when you are not signed in. |
 
 ## Languages
 
@@ -116,8 +111,8 @@ The full policy is in [PRIVACY.md](PRIVACY.md). In short:
 - Your usage records are read **on your computer** from Claude Code's local files (`.claude\projects`). They are not uploaded anywhere.
 - To get your real limits, the widget reads the sign-in token that Claude Code stores on your computer and sends it **only to Anthropic** (`api.anthropic.com`). The token is never written to a file, logged or shown.
 - Your account name and email, shown in Settings, are read from Claude Code's local files. They stay on your computer.
-- The only other request the widget makes is downloading Anthropic's public pricing page, to keep cost estimates accurate. It sends nothing about you.
-- With OpenAI selected, usage and limits are read from Codex's local session logs (`.codex\sessions`). Codex's sign-in file is never read and nothing is sent to OpenAI. The only request is downloading LiteLLM's public price list from GitHub, about once a day.
+- For Claude, the only other request is downloading Anthropic's public pricing page, to keep cost estimates accurate. It sends nothing about you.
+- With OpenAI selected, usage and limits are read from Codex's local session logs (`.codex\sessions`). Codex's sign-in file is never read and nothing is sent to OpenAI. The only request is downloading LiteLLM's public price list from `raw.githubusercontent.com`, about once a day.
 - The widget has no analytics or telemetry.
 
 ## Troubleshooting
